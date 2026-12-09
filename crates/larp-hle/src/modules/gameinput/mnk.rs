@@ -530,6 +530,8 @@ pub fn set_input_context(context: i32) -> bool {
     }
     let old = CONTEXT.swap(context as u8, Ordering::Relaxed);
     if old != context as u8 {
+        // keys held through the change must not give a late tap or an instant hold later
+        lock(&TAP_HOLD).clear();
         tracing::info!(context = CONTEXT_NAMES[context as usize], "mouse and keyboard: input context");
     }
     true
@@ -593,12 +595,35 @@ fn tap_hold_step(b: &Bindings, state: &mut Vec<(u8, u64, u64)>, held: impl Fn(u8
 }
 
 /// Reads another bindings file while the title runs (a mod's layout switch).
+/// Parsed files by path and text, so switching back and forth reuses them (only an
+/// edited file is parsed and kept again).
+static LOADED: Mutex<Vec<(String, String, &'static ContextBindings)>> = Mutex::new(Vec::new());
+/// The path last loaded by [`load_bindings_file`] (empty: the start-up bindings).
+static LOADED_PATH: Mutex<String> = Mutex::new(String::new());
+
+/// The path of the bindings file a mod last loaded, empty for the start-up bindings.
+pub fn loaded_bindings_path() -> String {
+    lock(&LOADED_PATH).clone()
+}
+
 pub fn load_bindings_file(path: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else { return false };
-    match parse(&text) {
-        Ok(b) => {
+    let cached = lock(&LOADED).iter().find(|x| x.0 == path && x.1 == text).map(|x| x.2);
+    let parsed = match cached {
+        Some(b) => Ok(b),
+        None => parse(&text).map(|b| {
             let b: &'static ContextBindings = Box::leak(Box::new(b));
+            let mut all = lock(&LOADED);
+            all.retain(|x| x.0 != path);
+            all.push((path.to_owned(), text.clone(), b));
+            b
+        }),
+    };
+    match parsed {
+        Ok(b) => {
             if let Ok(mut g) = SWAPPED.write() { *g = Some(b); }
+            lock(&TAP_HOLD).clear();
+            path.clone_into(&mut lock(&LOADED_PATH));
             tracing::info!(path, "mouse and keyboard: bindings switched");
             true
         }

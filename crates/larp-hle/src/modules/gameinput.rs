@@ -1389,6 +1389,13 @@ fn swapped_buttons(buttons: u32) -> u32 {
         };
         let pairs: Vec<(u32, u32)> = std::env::var("LARP_PAD_SWAP").unwrap_or_default().split(',')
             .filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((bit(a)?, bit(b)?))).collect();
+        // each button in one pair at most: chained pairs (A:B,B:X) would clear each other
+        let mut used = 0u32;
+        let pairs: Vec<(u32, u32)> = pairs.into_iter().filter(|&(a, b)| {
+            let ok = a != b && (a | b) & used == 0;
+            if ok { used |= a | b; } else { tracing::warn!(a, b, "pad: LARP_PAD_SWAP pair overlaps an earlier one, ignored"); }
+            ok
+        }).collect();
         if !pairs.is_empty() { tracing::info!(?pairs, "pad: buttons swapped (LARP_PAD_SWAP)"); }
         pairs
     });

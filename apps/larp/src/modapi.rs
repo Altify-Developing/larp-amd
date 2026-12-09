@@ -58,3 +58,24 @@ pub extern "C" fn larp_set_input_context(context: i32) -> i32 {
 pub extern "C" fn larp_inject_buttons(mask: u32, ms: u32) {
     larp_hle::modules::gameinput::inject_buttons(mask, ms);
 }
+
+/// Copies the path of the bindings file last loaded with `larp_load_bindings` into
+/// `out` (UTF-8, NUL-terminated when it fits) and returns its length in bytes; 0 when
+/// the start-up bindings are in use. A mod reloaded in the same process reads its
+/// layout from this.
+///
+/// # Safety
+///
+/// `out` has room for `cap` bytes, or is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn larp_bindings_path(out: *mut u8, cap: u32) -> u32 {
+    let path = larp_hle::modules::gameinput::mnk::loaded_bindings_path();
+    if !out.is_null() && cap as usize > path.len() {
+        // SAFETY: room for `cap` bytes, per the caller.
+        unsafe {
+            std::ptr::copy_nonoverlapping(path.as_ptr(), out, path.len());
+            out.add(path.len()).write(0);
+        }
+    }
+    path.len() as u32
+}
