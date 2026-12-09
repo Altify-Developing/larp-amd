@@ -28,8 +28,8 @@
 //!   toward where it moves (`LARP_WHEEL_SENS`, default 0.008).
 //!
 //! Left out from Darner: the world map's mouse cursor and drag, mouse hover
-//! and clicks in the title's menus, mouse wheel bindings, the vehicle camera
-//! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
+//! and clicks in the title's menus, mouse wheel bindings and the F1 settings rows
+//! (the vehicle camera auto-center is `crate::autocenter`). The keyboard keeps pressing
 //! the pad when a host pad is in use as well.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -994,6 +994,9 @@ pub(crate) fn on_raw_input(lparam: isize) {
     if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            crate::autocenter::note_mouse_motion();
+        }
     }
 }
 

@@ -5,8 +5,8 @@
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner, release v2026.12.04.01): the look
 //! hook, the pause/menu checks, the radial wheel check and the vehicle seat.
-//! Left out: the world map cursor and drag, the menu hover, and the vehicle
-//! camera auto-center bypass (the title's own behaviour stays).
+//! Left out: the world map cursor and drag and the menu hover. The vehicle
+//! camera auto-center switch is `crate::autocenter`, put in from here.
 //!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the
 //! `LookInputBlock` `(dHeading, dPitch)` radian deltas for both of the
@@ -559,6 +559,8 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; the build is known (the prologue matched).
+    unsafe { crate::autocenter::install(base) };
     // The pager lends past a lowered stream budget while the title is on a menu or the map (not while it
     // loads, before there is a player).
     larp_gpu::pager::set_paused_probe(paused_for_streaming);

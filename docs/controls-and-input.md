@@ -41,6 +41,18 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.
 
+### Vehicle Camera Auto-Center
+By default the camera swings back behind the vehicle as the game does. Set `vehicle_auto_center` in `controls.ini` (or `LARP_VEHICLE_AUTO_CENTER`), or change it live in the **`F10`** menu row *Vehicle camera auto-center*:
+
+| Value | Behaviour |
+| :--- | :--- |
+| `on` (default) | The game's own recentering. |
+| `weak` | Holds the camera for 4 s after the mouse last moved, then recenters slowly. |
+| `off` | Never recenters while in a vehicle. |
+| a number, e.g. `2.5` | Holds that many seconds after the mouse last moved, then recenters as usual (`auto` = 1.5). |
+
+Game build 1.0.2.1 only.
+
 ### Showing PC Key-Cap Button Prompts In-Game
 To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Larp\bin\launch.ps1`:
 ```powershell

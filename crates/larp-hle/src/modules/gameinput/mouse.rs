@@ -54,7 +54,6 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
-static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
 
 const MB_LEFT: u32 = 1 << 0;
 const MB_RIGHT: u32 = 1 << 1;
@@ -193,42 +192,7 @@ fn load_config() -> &'static Bindings {
         let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .map_or(true, |v| v.trim() != "0");
-
-        let mut custom: HashMap<String, String> = HashMap::new();
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(std::path::PathBuf::from(trimmed));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("controls.ini"));
-                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
-            }
-            if let Some(bin) = exe.parent() {
-                candidates.push(bin.join("controls.ini"));
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("controls.ini"));
-        }
-        for path in candidates {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                custom = parse_ini_text(&text);
-                tracing::info!(
-                    path = %path.display(),
-                    entries = custom.len(),
-                    "loaded custom controls.ini"
-                );
-                break;
-            }
-        }
-
+        let custom = controls_ini().clone();
         if let Some(v) = custom
             .get("sensitivity")
             .or_else(|| custom.get("mouse_sensitivity"))
@@ -244,14 +208,10 @@ fn load_config() -> &'static Bindings {
         if let Some(v) = custom.get("wheel_invert") {
             wheel_inv = v == "1" || v.eq_ignore_ascii_case("true");
         }
-        if let Some(v) = custom.get("vehicle_auto_center") {
-            auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
-        }
 
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
 
         let key_for = |names: &[&str], default: u8| -> Vec<u8> {
             for &name in names {
@@ -509,6 +469,9 @@ pub fn handle_window_message(
                     if (m.usFlags & 1) == 0 {
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
+                        if m.lLastX != 0 || m.lLastY != 0 {
+                            crate::autocenter::note_mouse_motion();
+                        }
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                     }
                 }
@@ -579,6 +542,52 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+/// The first `controls.ini` found (`LARP_CONTROLS_INI`, the package's root,
+/// `data/7952987A`, `bin`, the working folder), read once.
+fn controls_ini() -> &'static HashMap<String, String> {
+    static INI: OnceLock<HashMap<String, String>> = OnceLock::new();
+    INI.get_or_init(|| {
+        let mut custom: HashMap<String, String> = HashMap::new();
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                candidates.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
+                candidates.push(root.join("controls.ini"));
+                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+            }
+            if let Some(bin) = exe.parent() {
+                candidates.push(bin.join("controls.ini"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("controls.ini"));
+        }
+        for path in candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                custom = parse_ini_text(&text);
+                tracing::info!(
+                    path = %path.display(),
+                    entries = custom.len(),
+                    "loaded custom controls.ini"
+                );
+                break;
+            }
+        }
+
+        custom
+    })
+}
+
+/// One value of `controls.ini`, if it has the key.
+pub(crate) fn controls_ini_value(key: &str) -> Option<String> {
+    controls_ini().get(key).cloned()
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -625,11 +634,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
     let (mut rx, mut ry) = smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed));
-
-    // If vehicle auto-center is disabled, keep tiny deadzone-breaking nudge only when moving
-    if !VEHICLE_AUTO_CENTER.load(Ordering::Relaxed) && rx.abs() < 0.02 && ry.abs() < 0.02 {
-        // Leave stick neutral
-    }
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) if mouse isn't moving
     if rx == 0.0 {

@@ -59,6 +59,9 @@ pub enum Target {
     FirstPerson,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
+    /// The vehicle camera's auto-center (`larp_hle::autocenter`): 0 on,
+    /// -1 off, -2 weak, else the seconds it holds after the mouse moved.
+    VehicleAutoCenter,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -88,6 +91,7 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
+            Target::VehicleAutoCenter => Some("controls.ini, else on"),
         }
     }
 
@@ -108,6 +112,7 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::VehicleAutoCenter
             | Target::Language => false,
         }
     }
@@ -426,6 +431,23 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_MNK"),
+    },
+    Setting {
+        key: "vehicle_auto_center",
+        page: Page::Picture,
+        label: "Vehicle camera auto-center",
+        about: "How the camera swings back behind a vehicle after the mouse turned it. Off: never. Weak: held 4 s after the mouse last moved, then slowly. Seconds: held that long, then as the title does. Default: vehicle_auto_center in controls.ini, else on. Game build 1.0.2.1 only.",
+        target: Target::VehicleAutoCenter,
+        choices: &[
+            c("on", 0.0),
+            c("weak", -2.0),
+            c("off", -1.0),
+            c("1.5 s", 1.5),
+            c("3 s", 3.0),
+            c("6 s", 6.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Setting {
         key: "scaling_mode",
