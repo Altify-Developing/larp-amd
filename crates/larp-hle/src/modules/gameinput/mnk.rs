@@ -1340,10 +1340,12 @@ X = Space
         assert!(foot.buttons.contains(&(32, X)));
         assert!(vehicle.buttons.contains(&(32, A)) && !vehicle.buttons.contains(&(32, X)));
         assert!(vehicle.buttons.contains(&(b'E', LEFT_STICK)));
-        assert_eq!(vehicle.taps, vec![(b'Q', LEFT)]);
-        assert_eq!(vehicle.holds, vec![(b'Q', LEFT)]);
+        assert!(vehicle.buttons.contains(&(1, RIGHT_SHOULDER)) && !vehicle.axes[0].contains(&2));
+        assert!(vehicle.taps.is_empty() && vehicle.holds == vec![(b'Q', LEFT)]);
         assert!(!vehicle.buttons.iter().any(|&(k, _)| k == b'Q'));
-        assert!(air.buttons.contains(&(b'Q', RIGHT_SHOULDER)) && air.taps.is_empty());
+        assert!(air.buttons.contains(&(b'Q', LEFT)) && air.buttons.contains(&(b'G', LEFT_STICK)));
+        assert!(air.axes[1] == vec![b'W'] && !air.axes[5].contains(&b'W'));
+        assert!(!air.taps.iter().any(|&(k, _)| k == b'G'));
     }
 
     #[test]
