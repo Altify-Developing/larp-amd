@@ -51,3 +51,10 @@ pub unsafe extern "C" fn larp_load_bindings(path: *const c_char) -> i32 {
 pub extern "C" fn larp_set_input_context(context: i32) -> i32 {
     i32::from(larp_hle::modules::gameinput::mnk::set_input_context(context))
 }
+
+/// Holds pad buttons on pad 0 for `ms` milliseconds (bits as the title's pad: A = 0x4, B = 0x8,
+/// Menu = 0x1). For scripted tests.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_inject_buttons(mask: u32, ms: u32) {
+    larp_hle::modules::gameinput::inject_buttons(mask, ms);
+}

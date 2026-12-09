@@ -35,6 +35,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:larp_mnk_enabled");
         println!("cargo:rustc-link-arg-bins=/EXPORT:larp_load_bindings");
         println!("cargo:rustc-link-arg-bins=/EXPORT:larp_set_input_context");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_inject_buttons");
     }
     // The build the command line and `zip-logs` name: the tag the checkout is
     // at, with -dirty for local changes (`git describe`);

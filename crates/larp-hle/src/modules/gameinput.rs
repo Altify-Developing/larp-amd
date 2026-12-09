@@ -100,6 +100,27 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// Buttons a mod holds down on pad 0 until a deadline (`larp_inject_buttons`), past any
+/// keyboard or pad gating: (mask, until).
+static INJECT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+/// Holds `mask` (pad button bits, as `A` = 0x4) on pad 0 for `ms` milliseconds.
+pub fn inject_buttons(mask: u32, ms: u32) {
+    *lock(&INJECT) = (mask, Some(Instant::now() + std::time::Duration::from_millis(u64::from(ms))));
+}
+
+fn injected_buttons() -> u32 {
+    let mut i = lock(&INJECT);
+    match i.1 {
+        Some(t) if Instant::now() < t => i.0,
+        Some(_) => {
+            *i = (0, None);
+            0
+        }
+        None => 0,
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -678,7 +699,12 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (mut pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let injected = injected_buttons();
+        if injected != 0 {
+            let pad = pads[0].get_or_insert_with(PadState::default);
+            pad.buttons |= injected;
+        }
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
