@@ -1206,7 +1206,7 @@ mod tests {
         let with = format!("\u{feff}{DEFAULT_BINDINGS}");
         let a = parse(&with).expect("read with a byte-order mark");
         let b = parse(DEFAULT_BINDINGS).expect("the defaults");
-        assert_eq!(a.buttons.len(), b.buttons.len());
+        assert!(a.iter().zip(&b).all(|(a, b)| a.buttons.len() == b.buttons.len()));
     }
 
     fn held(vks: &[u8]) -> Vec<KeyState> {
