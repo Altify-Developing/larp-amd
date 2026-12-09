@@ -97,6 +97,8 @@ pub fn enabled() -> bool {
 /// mouse go at once; the camera hook and the raw mouse input stay in place and only act
 /// while it is on.
 pub fn set_enabled(on: bool) {
+    #[cfg(windows)]
+    larp_game::prompts::hook::set_keyboard(on);
     if ON.swap(on, Ordering::SeqCst) == on {
         return;
     }
@@ -306,9 +308,62 @@ DpadLeft = Left
 DpadRight = Right
 ";
 
+#[derive(Clone, Default)]
 struct Bindings {
     buttons: Vec<(u8, u32)>,
+    /// `tap:KEY`: a short press of the key gives a short press of the button.
+    taps: Vec<(u8, u32)>,
+    /// `hold:KEY`: the button while the key is held past [`HOLD_US`].
+    holds: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
+}
+
+/// Input contexts: `[foot]`, `[vehicle]`, `[aircraft]` sections of the file.
+pub const CONTEXT_FOOT: u8 = 0;
+pub const CONTEXT_VEHICLE: u8 = 1;
+pub const CONTEXT_AIRCRAFT: u8 = 2;
+const CONTEXT_NAMES: [&str; 3] = ["foot", "vehicle", "aircraft"];
+
+/// A key held this long is a hold; released sooner, a tap.
+const HOLD_US: u64 = 250_000;
+/// How long a tap presses its button.
+const TAP_PULSE_US: u64 = 80_000;
+
+/// One file's bindings, resolved for each context.
+type ContextBindings = [Bindings; 3];
+
+impl Bindings {
+    fn uses_key(&self, vk: u8) -> bool {
+        self.buttons.iter().chain(&self.taps).chain(&self.holds).any(|&(k, _)| k == vk)
+            || self.axes.iter().any(|a| a.contains(&vk))
+    }
+    fn sets_control(&self, bit: Option<u32>, axis: Option<usize>) -> bool {
+        match (bit, axis) {
+            (Some(bit), _) => self.buttons.iter().chain(&self.taps).chain(&self.holds).any(|&(_, b)| b == bit),
+            (_, Some(i)) => !self.axes[i].is_empty(),
+            _ => false,
+        }
+    }
+    #[allow(dead_code)]
+    fn is_empty(&self) -> bool {
+        self.buttons.is_empty() && self.taps.is_empty() && self.holds.is_empty() && self.axes.iter().all(Vec::is_empty)
+    }
+}
+
+/// A context's bindings: its section's lines, then the global lines whose
+/// control and key the section does not name.
+fn resolve(global: &Bindings, section: &Bindings) -> Bindings {
+    let mut out = section.clone();
+    let keep = |&(k, bit): &(u8, u32)| !section.uses_key(k) && !section.sets_control(Some(bit), None);
+    out.buttons.extend(global.buttons.iter().copied().filter(keep));
+    out.taps.extend(global.taps.iter().copied().filter(keep));
+    out.holds.extend(global.holds.iter().copied().filter(keep));
+    for i in 0..10 {
+        if !section.sets_control(None, Some(i)) {
+            out.axes[i].extend(global.axes[i].iter().copied().filter(|&k| !section.uses_key(k)));
+        }
+    }
+    out
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -347,11 +402,12 @@ fn key(name: &str) -> Option<u8> {
     })
 }
 
-fn parse(file: &str) -> Result<Bindings, String> {
-    let mut b = Bindings {
-        buttons: Vec::new(),
-        axes: Default::default(),
-    };
+/// The file's bindings for each context. Lines before any section apply in
+/// every context; `[foot]`, `[vehicle]` and `[aircraft]` lines in their own.
+fn parse(file: &str) -> Result<ContextBindings, String> {
+    let mut global = Bindings::default();
+    let mut sections: [Bindings; 3] = Default::default();
+    let mut current: Option<usize> = None;
     // A byte-order mark (Notepad, PowerShell 5's `Set-Content -Encoding utf8`) is no binding.
     let file = file.strip_prefix('\u{feff}').unwrap_or(file);
     for (i, line) in file.lines().enumerate() {
@@ -360,33 +416,69 @@ fn parse(file: &str) -> Result<Bindings, String> {
             continue;
         }
         let err = || format!("line {}: {}", i + 1, line);
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let name = name.trim();
+            current = Some(
+                CONTEXT_NAMES
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(name))
+                    .ok_or_else(err)?,
+            );
+            continue;
+        }
+        let b = match current {
+            Some(c) => &mut sections[c],
+            None => &mut global,
+        };
         let (out, input) = line.split_once('=').ok_or_else(err)?;
         let out = out.trim();
         // The old stick mode's setting; the native mouse has its own.
         if out.eq_ignore_ascii_case("Sensitivity") {
             continue;
         }
+        // 0 any press, 1 tap, 2 hold.
         let keys = input
             .split(',')
-            .map(|k| key(k).ok_or_else(err))
+            .map(|k| {
+                let k = k.trim();
+                let lower = k.to_ascii_lowercase();
+                let (mode, name) = if lower.starts_with("tap:") {
+                    (1u8, &k[4..])
+                } else if lower.starts_with("hold:") {
+                    (2u8, &k[5..])
+                } else {
+                    (0u8, k)
+                };
+                key(name).map(|vk| (mode, vk)).ok_or_else(err)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if let Some((_, bit)) = BUTTON_NAMES
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
-            b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
+            for (mode, k) in keys {
+                match mode {
+                    1 => b.taps.push((k, *bit)),
+                    2 => b.holds.push((k, *bit)),
+                    _ => b.buttons.push((k, *bit)),
+                }
+            }
         } else {
             let index = AXES
                 .iter()
                 .position(|s| s.eq_ignore_ascii_case(out))
                 .ok_or_else(err)?;
-            b.axes[index].extend(keys);
+            // A stick or trigger has no tap or hold.
+            if keys.iter().any(|&(mode, _)| mode != 0) {
+                return Err(err());
+            }
+            b.axes[index].extend(keys.into_iter().map(|(_, k)| k));
         }
     }
-    Ok(b)
+    Ok(std::array::from_fn(|c| resolve(&global, &sections[c])))
 }
 
-static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
+static BINDINGS: LazyLock<ContextBindings> = LazyLock::new(|| {
     let (from, text) = match std::env::var_os("LARP_MNK_BINDINGS") {
         Some(path) => match std::fs::read_to_string(&path) {
             Ok(text) => (path.to_string_lossy().into_owned(), text),
@@ -411,7 +503,7 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
         Ok(b) => {
             tracing::info!(
                 from,
-                buttons = b.buttons.len(),
+                buttons = b[0].buttons.len(),
                 bindings_only = *BINDINGS_ONLY,
                 "mouse and keyboard: key bindings"
             );
@@ -423,20 +515,103 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 error = e,
                 "mouse and keyboard: a binding is wrong, Darner's defaults used"
             );
-            parse(DEFAULT_BINDINGS).unwrap_or(Bindings {
-                buttons: Vec::new(),
-                axes: Default::default(),
-            })
+            parse(DEFAULT_BINDINGS).unwrap_or_default()
         }
     }
 });
+
+static SWAPPED: std::sync::RwLock<Option<&'static ContextBindings>> = std::sync::RwLock::new(None);
+static CONTEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CONTEXT_FOOT);
+
+/// Sets the input context (0 on foot, 1 vehicle, 2 aircraft); false for another value.
+pub fn set_input_context(context: i32) -> bool {
+    if !(0..=2).contains(&context) {
+        return false;
+    }
+    let old = CONTEXT.swap(context as u8, Ordering::Relaxed);
+    if old != context as u8 {
+        tracing::info!(context = CONTEXT_NAMES[context as usize], "mouse and keyboard: input context");
+    }
+    true
+}
+
+pub fn input_context() -> u8 {
+    CONTEXT.load(Ordering::Relaxed)
+}
+
+fn bindings() -> &'static Bindings {
+    let all = SWAPPED.read().ok().and_then(|g| *g).unwrap_or(&BINDINGS);
+    &all[usize::from(input_context()).min(2)]
+}
+
+/// Tap and hold state per key: when it went down (0 up), and until when its
+/// tap's pulse lasts.
+static TAP_HOLD: Mutex<Vec<(u8, u64, u64)>> = Mutex::new(Vec::new());
+
+/// The buttons the file's tap and hold keys press now, `held` saying which
+/// keys are down, at `now` microseconds.
+fn tap_hold_buttons(b: &Bindings, held: impl Fn(u8) -> bool, now: u64) -> u32 {
+    if b.taps.is_empty() && b.holds.is_empty() {
+        return 0;
+    }
+    let mut state = lock(&TAP_HOLD);
+    tap_hold_step(b, &mut state, held, now)
+}
+
+fn tap_hold_step(b: &Bindings, state: &mut Vec<(u8, u64, u64)>, held: impl Fn(u8) -> bool, now: u64) -> u32 {
+    let mut buttons = 0;
+    let mut keys: Vec<u8> = b.taps.iter().chain(&b.holds).map(|&(k, _)| k).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for vk in keys {
+        let i = match state.iter().position(|s| s.0 == vk) {
+            Some(i) => i,
+            None => {
+                state.push((vk, 0, 0));
+                state.len() - 1
+            }
+        };
+        let (_, down_at, pulse_until) = &mut state[i];
+        if held(vk) {
+            if *down_at == 0 {
+                *down_at = now.max(1);
+            }
+            if now.saturating_sub(*down_at) >= HOLD_US {
+                buttons |= b.holds.iter().filter(|&&(k, _)| k == vk).fold(0, |a, &(_, bit)| a | bit);
+            }
+        } else if *down_at != 0 {
+            if now.saturating_sub(*down_at) < HOLD_US {
+                *pulse_until = now + TAP_PULSE_US;
+            }
+            *down_at = 0;
+        }
+        if now < *pulse_until {
+            buttons |= b.taps.iter().filter(|&&(k, _)| k == vk).fold(0, |a, &(_, bit)| a | bit);
+        }
+    }
+    buttons
+}
+
+/// Reads another bindings file while the title runs (a mod's layout switch).
+pub fn load_bindings_file(path: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    match parse(&text) {
+        Ok(b) => {
+            let b: &'static ContextBindings = Box::leak(Box::new(b));
+            if let Ok(mut g) = SWAPPED.write() { *g = Some(b); }
+            tracing::info!(path, "mouse and keyboard: bindings switched");
+            true
+        }
+        Err(e) => { tracing::warn!(path, error = e, "mouse and keyboard: bindings not switched"); false }
+    }
+}
 
 /// The keys bound to each gamepad control, first choice first, for the keyboard
 /// prompts (`larp_game::prompts::use_bound_keys`); `None` while mouse and keyboard
 /// is off. The right stick is the mouse, so a look way without a key has none.
 /// Ported from Darner (`mnk::prompt_keys`).
 pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
-    enabled().then(|| bound_controls(&BINDINGS))
+    enabled().then(|| bound_controls(bindings()))
 }
 
 /// [`prompt_keys`] for one set of bindings.
@@ -474,6 +649,8 @@ fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
         let keys = b
             .buttons
             .iter()
+            .chain(&b.taps)
+            .chain(&b.holds)
             .filter(|&&(_, on)| on == bit)
             .map(|&(key, _)| key);
         (control, keys.collect())
@@ -519,7 +696,8 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     let buttons = b
         .buttons
         .iter()
-        .fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all });
+        .fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all })
+        | tap_hold_buttons(b, &held, now_us());
     let (lt, rt, left_x, up, down) = (axis(0), axis(1), axis(3) - axis(2), axis(5), axis(4));
     let (left_trigger, right_trigger, left_y) = if driving {
         (lt.max(down), rt.max(up), 0.0)
@@ -537,11 +715,83 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Key gate: window switches (Alt+Tab, Ctrl+click, Win shortcuts) never leak.
+// ---------------------------------------------------------------------------
+
+const VK_ALT: [u8; 3] = [0x12, 0xA4, 0xA5];
+const VK_CTRL: [u8; 3] = [0x11, 0xA2, 0xA3];
+/// After the focus comes back, Ctrl and Tab wait this long.
+const REGAIN_QUIET_US: u64 = 150_000;
+
+/// Which held keys may press the pad: none without the focus or with Alt
+/// down; a key held when the focus came back or when Alt went down counts
+/// only once it was let go and pressed again.
+#[derive(Default)]
+struct KeyGate {
+    /// Keys that must be released before they count.
+    blocked: Vec<u8>,
+    had_focus: bool,
+    regained_at: u64,
+}
+
+impl KeyGate {
+    /// The keys of `down` that count; `false` second when nothing does (the
+    /// tap and hold state is to be dropped).
+    fn step(&mut self, down: &[u8], focused: bool, now: u64) -> (Vec<u8>, bool) {
+        if !focused {
+            self.had_focus = false;
+            self.blocked.clear();
+            return (Vec::new(), false);
+        }
+        if !self.had_focus {
+            self.had_focus = true;
+            self.regained_at = now.max(1);
+            self.blocked = down.to_vec();
+        }
+        self.blocked.retain(|vk| down.contains(vk));
+        if down.iter().any(|vk| VK_ALT.contains(vk)) {
+            for &vk in down {
+                if !self.blocked.contains(&vk) {
+                    self.blocked.push(vk);
+                }
+            }
+            return (Vec::new(), false);
+        }
+        let quiet = self.regained_at != 0 && now.saturating_sub(self.regained_at) < REGAIN_QUIET_US;
+        let live = down
+            .iter()
+            .copied()
+            .filter(|vk| !self.blocked.contains(vk) && !VK_ALT.contains(vk))
+            .filter(|vk| !(quiet && (*vk == VK_TAB || VK_CTRL.contains(vk))))
+            .collect();
+        (live, true)
+    }
+
+    fn lose_focus(&mut self) {
+        self.had_focus = false;
+        self.blocked.clear();
+    }
+}
+
+static KEY_GATE: LazyLock<Mutex<KeyGate>> = LazyLock::new(|| Mutex::new(KeyGate::default()));
+
+/// The keys that may press the pad this poll.
+fn gated_keys(keys: &[KeyState]) -> Vec<KeyState> {
+    let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let has_window = GAME_HWND.load(Ordering::Relaxed) != 0;
+    let (live, any) = lock(&KEY_GATE).step(&down, !has_window || focused(), now_us());
+    if !any {
+        lock(&TAP_HOLD).clear();
+    }
+    keys.iter().copied().filter(|k| live.contains(&k.virtual_key)).collect()
+}
+
 /// The keys' pad: the table, and the file's buttons, a key the file binds
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
+    let b = bindings();
     let driving = seat == VehicleSeat::Driver;
     if *BINDINGS_ONLY {
         return bound_only_pad(keys, b, driving);
@@ -553,7 +803,9 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             0.0
         }
     };
-    let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
+    let rebound = |vk: u8| {
+        b.buttons.iter().chain(&b.taps).chain(&b.holds).any(|&(key, _)| same_key(key, vk))
+    };
     let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -570,7 +822,11 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         } else {
             all
         }
-    });
+    }) | tap_hold_buttons(
+        b,
+        |vk| keys.iter().any(|k| binding_held(vk, k)),
+        now_us(),
+    );
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             on(KEY_LT).max(on(KEY_MOVE_DOWN)),
@@ -809,6 +1065,9 @@ pub(crate) fn on_button(message: u32) -> bool {
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     LATCHED.store(0, Ordering::Relaxed);
+    SWALLOWED.store(0, Ordering::Relaxed);
+    lock(&TAP_HOLD).clear();
+    lock(&KEY_GATE).lose_focus();
     apply_capture(false);
 }
 
@@ -877,7 +1136,8 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
-    let k = stand_in_pad(keys, seat);
+    let keys = gated_keys(keys);
+    let k = stand_in_pad(&keys, seat);
     let m = mouse_pad(seat);
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
@@ -914,9 +1174,138 @@ mod tests {
 
     #[test]
     fn darners_default_file_parses() {
-        let b = parse(DEFAULT_BINDINGS).unwrap();
-        assert!(b.buttons.contains(&(0x20, X)));
-        assert_eq!(b.axes[5], vec![b'W']);
+        let all = parse(DEFAULT_BINDINGS).unwrap();
+        for b in &all {
+            assert!(b.buttons.contains(&(0x20, X)));
+            assert_eq!(b.axes[5], vec![b'W']);
+            assert!(b.taps.is_empty() && b.holds.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_gta6_file_parses_flat() {
+        let all = parse(include_str!("testdata/bindings-flat.ini")).unwrap();
+        assert!(all[0].buttons.contains(&(9, LEFT_SHOULDER)));
+        assert_eq!(all[0].buttons, all[1].buttons);
+        assert_eq!(all[1].buttons, all[2].buttons);
+    }
+
+    const SECTIONED: &str = "\
+RB = Q
+LB = Tab
+LS = Ctrl
+[vehicle]
+DpadLeft = hold:Q
+RB = tap:Q    # stand-in: next station
+LS = E
+[aircraft]
+X = Space
+";
+
+    #[test]
+    fn sections_override_the_global_lines() {
+        let [foot, vehicle, air] = parse(SECTIONED).unwrap();
+        assert!(foot.buttons.contains(&(b'Q', RIGHT_SHOULDER)));
+        assert!(foot.buttons.contains(&(17, LEFT_STICK)));
+        // The vehicle's Q is tap/hold only, its LS is E alone; Tab stays.
+        assert!(!vehicle.buttons.iter().any(|&(k, _)| k == b'Q'));
+        assert_eq!(vehicle.holds, vec![(b'Q', LEFT)]);
+        assert_eq!(vehicle.taps, vec![(b'Q', RIGHT_SHOULDER)]);
+        assert!(vehicle.buttons.contains(&(b'E', LEFT_STICK)));
+        assert!(!vehicle.buttons.contains(&(17, LEFT_STICK)));
+        assert!(vehicle.buttons.contains(&(9, LEFT_SHOULDER)));
+        // Aircraft: global lines plus its own.
+        assert!(air.buttons.contains(&(b'Q', RIGHT_SHOULDER)));
+        assert!(air.buttons.contains(&(32, X)));
+    }
+
+    #[test]
+    fn bad_sections_and_modes_are_errors() {
+        assert!(parse("[boat]\nA = Space").is_err());
+        assert!(parse("MoveUp = hold:W").is_err());
+        assert!(parse("A = press:Space").is_err());
+        assert!(parse("A = TAP:Space").is_ok());
+    }
+
+    #[test]
+    fn alt_tab_does_not_leak_tab() {
+        let mut g = KeyGate::default();
+        assert!(g.step(&[], true, 1_000_000).1);
+        // Alt down, then Tab: nothing.
+        assert_eq!(g.step(&[0xA4], true, 1_100_000).0, Vec::<u8>::new());
+        assert_eq!(g.step(&[0xA4, VK_TAB], true, 1_200_000).0, Vec::<u8>::new());
+        // Alt up with Tab still held: Tab waits for a release.
+        assert_eq!(g.step(&[VK_TAB], true, 1_300_000).0, Vec::<u8>::new());
+        assert_eq!(g.step(&[], true, 1_400_000).0, Vec::<u8>::new());
+        assert_eq!(g.step(&[VK_TAB], true, 1_500_000).0, vec![VK_TAB]);
+    }
+
+    #[test]
+    fn keys_held_on_regain_wait_for_release() {
+        let mut g = KeyGate::default();
+        g.step(&[b'W'], true, 1_000_000);
+        assert_eq!(g.step(&[b'W', 0xA2], false, 2_000_000).0, Vec::<u8>::new());
+        // Back with W and Ctrl held: neither counts.
+        assert_eq!(g.step(&[b'W', 0xA2], true, 3_000_000).0, Vec::<u8>::new());
+        assert_eq!(g.step(&[b'W', 0xA2], true, 4_000_000).0, Vec::<u8>::new());
+        assert_eq!(g.step(&[b'W'], true, 4_100_000).0, Vec::<u8>::new());
+        assert_eq!(g.step(&[b'W', 0xA2], true, 4_200_000).0, vec![0xA2]);
+    }
+
+    #[test]
+    fn ctrl_and_tab_are_quiet_right_after_regain() {
+        let mut g = KeyGate::default();
+        g.step(&[], false, 1_000_000);
+        g.step(&[], true, 2_000_000);
+        assert_eq!(g.step(&[0xA2, VK_TAB, b'W'], true, 2_050_000).0, vec![b'W']);
+        assert_eq!(g.step(&[0xA2, VK_TAB, b'W'], true, 2_200_000).0, vec![0xA2, VK_TAB, b'W']);
+    }
+
+    #[test]
+    fn alt_is_never_live() {
+        let mut g = KeyGate::default();
+        g.step(&[], true, 1_000_000);
+        assert_eq!(g.step(&[0xA5, b'W'], true, 2_000_000), (vec![], false));
+    }
+
+    #[test]
+    fn tap_pulses_and_hold_waits() {
+        let [_, v, _] = parse(SECTIONED).unwrap();
+        let mut st = Vec::new();
+        let up = |_: u8| false;
+        let q = |k: u8| k == b'Q';
+        // Tap: down at 0.1 s, up at 0.2 s, pulse for 80 ms.
+        assert_eq!(tap_hold_step(&v, &mut st, q, 100_000), 0);
+        assert_eq!(tap_hold_step(&v, &mut st, up, 200_000), RIGHT_SHOULDER);
+        assert_eq!(tap_hold_step(&v, &mut st, up, 270_000), RIGHT_SHOULDER);
+        assert_eq!(tap_hold_step(&v, &mut st, up, 290_000), 0);
+        // Hold: nothing until 250 ms, then D-pad left while held, no tap after.
+        assert_eq!(tap_hold_step(&v, &mut st, q, 1_000_000), 0);
+        assert_eq!(tap_hold_step(&v, &mut st, q, 1_200_000), 0);
+        assert_eq!(tap_hold_step(&v, &mut st, q, 1_260_000), LEFT);
+        assert_eq!(tap_hold_step(&v, &mut st, up, 1_500_000), 0);
+        assert_eq!(tap_hold_step(&v, &mut st, up, 1_520_000), 0);
+    }
+
+    #[test]
+    fn the_gta5_file_parses_by_context() {
+        let [foot, vehicle, air] = parse(include_str!("testdata/bindings-gta5.ini")).unwrap();
+        assert!(foot.buttons.contains(&(b'Q', RIGHT_SHOULDER)));
+        assert!(foot.buttons.contains(&(32, X)));
+        assert!(vehicle.buttons.contains(&(32, A)) && !vehicle.buttons.contains(&(32, X)));
+        assert!(vehicle.buttons.contains(&(b'E', LEFT_STICK)));
+        assert_eq!(vehicle.taps, vec![(b'Q', LEFT)]);
+        assert_eq!(vehicle.holds, vec![(b'Q', LEFT)]);
+        assert!(!vehicle.buttons.iter().any(|&(k, _)| k == b'Q'));
+        assert!(air.buttons.contains(&(b'Q', RIGHT_SHOULDER)) && air.taps.is_empty());
+    }
+
+    #[test]
+    fn context_switch() {
+        assert!(set_input_context(1));
+        assert_eq!(input_context(), 1);
+        assert!(!set_input_context(3));
+        assert!(set_input_context(0));
     }
 
     #[test]

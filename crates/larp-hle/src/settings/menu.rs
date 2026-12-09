@@ -204,7 +204,7 @@ fn act_on(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;

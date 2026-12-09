@@ -11,6 +11,7 @@ mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+mod modapi;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;

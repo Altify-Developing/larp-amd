@@ -89,6 +89,22 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
 
+/// Mouse and keyboard is on: prompts are drawn as key caps whatever [`STYLE`]
+/// is, so the prompts follow the pad/keyboard switch while the title runs.
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+/// Mouse and keyboard switched on or off: movies loaded from now on carry
+/// key caps (on) or the hook's own style (off).
+pub fn set_keyboard(on: bool) {
+    if KEYBOARD.swap(on, Ordering::SeqCst) != on {
+        tracing::info!(on, "prompts: following mouse and keyboard");
+    }
+}
+
+fn current_style() -> Style {
+    if KEYBOARD.load(Ordering::Relaxed) { Style::KeyCaps } else { STYLE.get().copied().unwrap_or(Style::KeyCaps) }
+}
+
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
@@ -115,7 +131,8 @@ fn warn_once(warning: Warning) {
 
 /// A movie the store handed over and our redrawn copy of it.
 struct Drawn {
-    original: Box<[u8]>,
+    original: &'static [u8],
+    style: Style,
     redrawn: &'static [u8],
 }
 
@@ -124,7 +141,7 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    original: &'static [u8],
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
@@ -134,6 +151,7 @@ struct Kept {
     drawn: Vec<Drawn>,
     refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
+    originals: Vec<&'static [u8]>,
 }
 
 /// Held only to look up or change an entry: never across a call into the
@@ -142,6 +160,7 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     drawn: Vec::new(),
     refused: Vec::new(),
     stored: Vec::new(),
+    originals: Vec::new(),
 });
 
 fn kept() -> MutexGuard<'static, Kept> {
@@ -305,14 +324,14 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+/// The copy of `original` redrawn in `style`, drawn once for each distinct
+/// original and style. `None` when it is not the icon movie or cannot be
+/// drawn; an icon movie that cannot be drawn is remembered, and not tried again.
+fn redrawn(original: &'static [u8], style: Style) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
+            .find(|drawn| drawn.style == style && drawn.original == original)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -320,10 +339,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.contains(&original) {
+        if kept.refused.iter().any(|r| &r[..] == original) {
             return None;
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+        if kept.drawn.len() >= MOST_DRAWN * 2 {
             drop(kept);
             warn_once(Warning::TooManyMovies);
             return None;
@@ -331,8 +350,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let warning = match style.redraw(original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -340,7 +358,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn { original, style, redrawn });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
@@ -359,12 +377,23 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if kept.refused.len() < MOST_DRAWN && !kept.refused.iter().any(|r| &r[..] == original) {
+        kept.refused.push(original.into());
     }
     drop(kept);
     warn_once(warning);
     None
+}
+
+/// `copy` as a lasting original: the one kept before when equal.
+fn lasting(copy: Box<[u8]>) -> &'static [u8] {
+    let mut kept = kept();
+    if let Some(same) = kept.originals.iter().find(|o| ***o == *copy) {
+        return same;
+    }
+    let leaked: &'static [u8] = Box::leak(copy);
+    kept.originals.push(leaked);
+    leaked
 }
 
 /// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
@@ -375,12 +404,34 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
-    let mut kept = kept();
-    kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(copy) = (unsafe { copy_of(memory) }) else {
+        kept().stored.retain(|stored| stored.tag != memory.tag);
         return;
     };
+    // only the icon movie is kept: its copy in the current style decides that
+    let original = {
+        let kept = kept();
+        kept.originals.iter().find(|o| ***o == *copy).copied()
+    };
+    let original = match original {
+        Some(o) => o,
+        None => {
+            // drawing tells whether it is the icon movie before it is kept for good
+            let fonts = OnceCell::new();
+            let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+            if current_style().redraw(&copy, &glyph).is_err() {
+                kept().stored.retain(|stored| stored.tag != memory.tag);
+                return;
+            }
+            lasting(copy)
+        }
+    };
+    let ok = redrawn(original, current_style()).is_some();
+    let mut kept = kept();
+    kept.stored.retain(|stored| stored.tag != memory.tag);
+    if !ok {
+        return;
+    }
     if kept.stored.len() >= MOST_STORED {
         kept.stored.remove(0);
     }
@@ -388,19 +439,21 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        original,
     });
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    kept()
+    let original = kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| stored.original)?;
+    // the lock is let go before drawing, which takes it again
+    redrawn(original, current_style())
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
@@ -418,7 +471,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+        match current_style() {
             Style::KeyCaps => {
                 tracing::info!("prompts: the title loads the icon movie with key caps");
             }

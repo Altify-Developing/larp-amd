@@ -1340,12 +1340,40 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            let mut state = *state;
+            state.buttons = swapped_buttons(state.buttons);
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            unsafe { out.write(state) };
             true
         }
         _ => false,
     }
+}
+
+/// Button pairs swapped for the title, from `LARP_PAD_SWAP` (for example
+/// `LB:LS,RB:RS`): names A B X Y LB RB LS RS UP DOWN LEFT RIGHT VIEW MENU.
+fn swapped_buttons(buttons: u32) -> u32 {
+    static PAIRS: std::sync::LazyLock<Vec<(u32, u32)>> = std::sync::LazyLock::new(|| {
+        let bit = |n: &str| match n.trim().to_ascii_uppercase().as_str() {
+            "A" => Some(A), "B" => Some(B), "X" => Some(X), "Y" => Some(Y),
+            "LB" => Some(LEFT_SHOULDER), "RB" => Some(RIGHT_SHOULDER),
+            "LS" => Some(LEFT_STICK), "RS" => Some(RIGHT_STICK),
+            "UP" => Some(UP), "DOWN" => Some(DOWN), "LEFT" => Some(LEFT), "RIGHT" => Some(RIGHT),
+            "VIEW" => Some(VIEW), "MENU" => Some(0x1), _ => None,
+        };
+        let pairs: Vec<(u32, u32)> = std::env::var("LARP_PAD_SWAP").unwrap_or_default().split(',')
+            .filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((bit(a)?, bit(b)?))).collect();
+        if !pairs.is_empty() { tracing::info!(?pairs, "pad: buttons swapped (LARP_PAD_SWAP)"); }
+        pairs
+    });
+    let mut out = buttons;
+    for &(a, b) in PAIRS.iter() {
+        let (ha, hb) = (buttons & a != 0, buttons & b != 0);
+        out &= !(a | b);
+        if ha { out |= b; }
+        if hb { out |= a; }
+    }
+    out
 }
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {

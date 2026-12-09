@@ -932,3 +932,16 @@ mod tests {
         assert_eq!(parse(s, "boost"), None);
     }
 }
+
+/// Sets option `key` to the choice whose text is `value` (or `default`), as the
+/// F10 menu would: written to the settings file and given to the title or the
+/// layer at once where it can be. For mods running in the process
+/// (`larp_set_option`). False when there is no such option or value.
+pub fn set_option(key: &str, value: &str) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    let Some(o) = s.opts.iter().position(|o| o.def.key.eq_ignore_ascii_case(key)) else { return false };
+    let Some(pick) = parse(s.opts[o].def, value) else { return false };
+    menu::change(s, o, pick);
+    true
+}

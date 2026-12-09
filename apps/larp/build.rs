@@ -31,6 +31,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_set_option");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_mnk_enabled");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_load_bindings");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_set_input_context");
     }
     // The build the command line and `zip-logs` name: the tag the checkout is
     // at, with -dirty for local changes (`git describe`);
