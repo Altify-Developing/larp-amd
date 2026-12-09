@@ -520,7 +520,11 @@ static BINDINGS: LazyLock<ContextBindings> = LazyLock::new(|| {
     }
 });
 
-static SWAPPED: std::sync::RwLock<Option<&'static ContextBindings>> = std::sync::RwLock::new(None);
+/// Bindings a mod loaded with [`load_bindings_file`], shared so a replaced file is freed
+/// once no reader holds it (it used to be leaked, one per load).
+type Shared = std::sync::Arc<ContextBindings>;
+
+static SWAPPED: std::sync::RwLock<Option<Shared>> = std::sync::RwLock::new(None);
 static CONTEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CONTEXT_FOOT);
 
 /// Sets the input context (0 on foot, 1 vehicle, 2 aircraft); false for another value.
@@ -541,9 +545,20 @@ pub fn input_context() -> u8 {
     CONTEXT.load(Ordering::Relaxed)
 }
 
-fn bindings() -> &'static Bindings {
-    let all = SWAPPED.read().ok().and_then(|g| *g).unwrap_or(&BINDINGS);
-    &all[usize::from(input_context()).min(2)]
+/// The bindings of the current context: a loaded file (kept alive while borrowed) or
+/// the start-up bindings.
+struct Current(Option<Shared>, usize);
+
+impl std::ops::Deref for Current {
+    type Target = Bindings;
+    fn deref(&self) -> &Bindings {
+        &self.0.as_deref().unwrap_or(&*BINDINGS)[self.1]
+    }
+}
+
+fn bindings() -> Current {
+    let swapped = SWAPPED.read().ok().and_then(|g| g.clone());
+    Current(swapped, usize::from(input_context()).min(2))
 }
 
 /// Tap and hold state per key: when it went down (0 up), and until when its
@@ -597,7 +612,9 @@ fn tap_hold_step(b: &Bindings, state: &mut Vec<(u8, u64, u64)>, held: impl Fn(u8
 /// Reads another bindings file while the title runs (a mod's layout switch).
 /// Parsed files by path and text, so switching back and forth reuses them (only an
 /// edited file is parsed and kept again).
-static LOADED: Mutex<Vec<(String, String, &'static ContextBindings)>> = Mutex::new(Vec::new());
+static LOADED: Mutex<Vec<(String, String, Shared)>> = Mutex::new(Vec::new());
+/// Files kept in [`LOADED`]; the oldest is dropped past this (layout switches use two).
+const MAX_LOADED: usize = 4;
 /// The path last loaded by [`load_bindings_file`] (empty: the start-up bindings).
 static LOADED_PATH: Mutex<String> = Mutex::new(String::new());
 
@@ -608,14 +625,17 @@ pub fn loaded_bindings_path() -> String {
 
 pub fn load_bindings_file(path: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else { return false };
-    let cached = lock(&LOADED).iter().find(|x| x.0 == path && x.1 == text).map(|x| x.2);
+    let cached = lock(&LOADED).iter().find(|x| x.0 == path && x.1 == text).map(|x| x.2.clone());
     let parsed = match cached {
         Some(b) => Ok(b),
         None => parse(&text).map(|b| {
-            let b: &'static ContextBindings = Box::leak(Box::new(b));
+            let b: Shared = std::sync::Arc::new(b);
             let mut all = lock(&LOADED);
             all.retain(|x| x.0 != path);
-            all.push((path.to_owned(), text.clone(), b));
+            all.push((path.to_owned(), text.clone(), b.clone()));
+            if all.len() > MAX_LOADED {
+                all.remove(0);
+            }
             b
         }),
     };
@@ -636,7 +656,7 @@ pub fn load_bindings_file(path: &str) -> bool {
 /// is off. The right stick is the mouse, so a look way without a key has none.
 /// Ported from Darner (`mnk::prompt_keys`).
 pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
-    enabled().then(|| bound_controls(bindings()))
+    enabled().then(|| bound_controls(&bindings()))
 }
 
 /// [`prompt_keys`] for one set of bindings.
@@ -816,7 +836,8 @@ fn gated_keys(keys: &[KeyState]) -> Vec<KeyState> {
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = bindings();
+    let current = bindings();
+    let b: &Bindings = &current;
     let driving = seat == VehicleSeat::Driver;
     if *BINDINGS_ONLY {
         return bound_only_pad(keys, b, driving);
